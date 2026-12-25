@@ -874,7 +874,7 @@ function ComposerDock({
           availableCommands={state.availableCommands}
           connected={status === "open" && !state.workerStopped && !state.workerRestarting}
           turnActive={state.turnActive}
-          enqueuePrompt={ctx.sendPrompt}
+          enqueuePrompt={ctx.sendFromComposer}
           queueClearState={ctx.queueClearState}
           resumeAfterClear={ctx.resumeAfterClear}
           promptCapabilities={state.promptCapabilities}
