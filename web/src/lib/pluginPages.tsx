@@ -62,19 +62,24 @@ const TONE_ICON: Record<PluginUiTone, string> = {
 
 /** The palette's group of each page whose plugin was asked. A result opens the page with its link. */
 export function buildPluginSearchGroups(answers: PluginSearchAnswer[]): PluginSearchGroup[] {
-  return answers.map(({ page, found }) => {
+  return answers.map(({ page, found, stale }) => {
     const id = `plugin:${page.plugin_id}/${page.id}` as const;
+    const links = new Map<string, number>();
     return {
       id,
       title: page.title,
       total: found?.total ?? 0,
-      direct: found?.direct ?? false,
+      direct: !stale && !!found?.direct,
       failed: !found,
-      actions: (found?.results ?? []).map(({ title, link, detail, meta, status, at }, index) => {
+      stale,
+      actions: (found?.results ?? []).map(({ title, link, detail, meta, status, at }) => {
+        // Two results may have the same link.
+        const nth = links.get(link) ?? 0;
+        links.set(link, nth + 1);
         const tone = status?.tone ?? "neutral";
         const Icon = status && (lucideIcon(status.icon) ?? lucideIcon(TONE_ICON[tone]));
         return {
-          id: `${id}:${index}`,
+          id: `${id}:${link}:${nth}`,
           title,
           detail,
           meta,

@@ -1133,7 +1133,8 @@ pub struct PageSearchQuery {
 }
 
 /// `GET /api/plugins/{id}/pages/{page_id}/search`: what the page's plugin finds for the typed text.
-/// A read like the search in conversations: allowed in `--read-only`, closed in CityHall.
+/// Closed in CityHall like the search in conversations; with `--read-only` no plugin runs, so
+/// nobody answers.
 pub async fn search_plugin_page(
     State(state): State<std::sync::Arc<AppState>>,
     Path((id, page_id)): Path<(String, String)>,
@@ -1455,7 +1456,7 @@ pub async fn open_plugin_page_terminal(
     Json(body): Json<PluginPageTerminalBody>,
 ) -> Response {
     use crate::daemon::ApiErrorCode;
-    use plugin::page_terminal::{open, OpenError};
+    use plugin::page_terminal::{find, open};
     if state.read_only {
         return super::read_only_response();
     }
@@ -1469,9 +1470,12 @@ pub async fn open_plugin_page_terminal(
         );
     }
     if let Some(link) = &body.link {
-        let takes_links = plugin::registry()
-            .active()
-            .any(|p| p.id() == id && p.manifest.page_deep_link(&page_id));
+        // The plugin keeps the link for its view, so it must not hear of one when no view can open.
+        let registry = plugin::registry();
+        let takes_links = match find(&registry, &id, &page_id) {
+            Ok((plugin, _)) => plugin.manifest.page_deep_link(&page_id),
+            Err(error) => return page_terminal_error(&id, error),
+        };
         if !takes_links || !aoe_plugin_api::deep_link_value_ok(link) {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -1479,9 +1483,16 @@ pub async fn open_plugin_page_terminal(
                 "This page can't open that link",
             );
         }
-        if let Some(host) = &state.plugin_host {
-            let params = json!({ "page_id": page_id, "link": link });
-            host.notify_worker(&id, "plugin.page.open", params).await;
+        let params = json!({ "page_id": page_id, "link": link });
+        let told = match &state.plugin_host {
+            Some(host) => host.notify_worker(&id, "plugin.page.open", params).await,
+            None => false,
+        };
+        if !told {
+            return super::api_error_with_code_header(
+                ApiErrorCode::PluginTerminalFailed,
+                "The plugin isn't running right now, so this result can't be opened. Try again in a moment.",
+            );
         }
     }
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
@@ -1500,21 +1511,24 @@ pub async fn open_plugin_page_terminal(
             },
         })
         .into_response(),
-        Ok(Err(e @ OpenError::Unknown)) => {
-            super::api_error_with_code_header(ApiErrorCode::PluginTerminalNotFound, e.to_string())
-        }
-        Ok(Err(e @ OpenError::Inactive)) => {
-            super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
-        }
-        Ok(Err(e @ OpenError::NotRunning(_))) => {
-            super::api_error_with_code_header(ApiErrorCode::SessionNotRunning, e.to_string())
-        }
-        Ok(Err(OpenError::Failed(e))) => {
-            tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
-            super::api_error_with_code_header(ApiErrorCode::PluginTerminalFailed, format!("{e:#}"))
-        }
+        Ok(Err(error)) => page_terminal_error(&plugin, error),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
+}
+
+fn page_terminal_error(plugin: &str, error: plugin::page_terminal::OpenError) -> Response {
+    use crate::daemon::ApiErrorCode;
+    use plugin::page_terminal::OpenError;
+    let code = match &error {
+        OpenError::Unknown => ApiErrorCode::PluginTerminalNotFound,
+        OpenError::Inactive => ApiErrorCode::PluginInactive,
+        OpenError::NotRunning(_) => ApiErrorCode::SessionNotRunning,
+        OpenError::Failed(e) => {
+            tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
+            ApiErrorCode::PluginTerminalFailed
+        }
+    };
+    super::api_error_with_code_header(code, format!("{error:#}"))
 }
 
 /// `POST /api/plugins/{id}/worker/restart`: reload plugins and replace the
@@ -2356,12 +2370,13 @@ mod tests {
 
     /// A plugin whose worker answers one search and writes down what it was sent.
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_search_asks_the_pages_plugin_and_a_chosen_link_is_told_to_it() {
-        let _reload = plugin::ReloadRegistryOnDrop;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let sent = tempfile::NamedTempFile::new().unwrap();
+    /// The active plugin `acme.notes`, whose worker writes what it gets to `sent`, and its running host.
+    async fn notes_plugin(
+        sent: &std::path::Path,
+    ) -> (
+        std::sync::Arc<AppState>,
+        std::sync::Arc<plugin::host::PluginHost>,
+    ) {
         let script = r##"while IFS= read -r line; do
             printf '%s\n' "$line" >> "$1"
             case "$line" in *provider.notes.find*)
@@ -2369,35 +2384,26 @@ mod tests {
                 echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"total\":7,\"results\":[{\"title\":\"Cache\",\"link\":\"n.1\"},{}]}}";;
             esac
         done"##;
-        let command = ["sh", "-c", script, "sh", sent.path().to_str().unwrap()];
-        let command = json!(command);
+        let command = json!(["sh", "-c", script, "sh", sent.to_str().unwrap()]);
+        let page = |id: &str, extra: &str| {
+            format!(
+                "\n[[ui]]\nslot = \"page\"\nid = \"{id}\"\ntitle = \"Notes\"\nentry = \"x.html\"\n\
+                 deep_link = true\nsearch = \"notes.find\"\n{extra}"
+            )
+        };
         plugin::install_test_plugin(
             "acme.notes",
             75,
-            &["runtime.worker", "search.provide"],
+            &["runtime.worker", "search.provide", "process.spawn"],
             &format!(
-                "{command}\n\n[[provider_calls]]\nname = \"notes.find\"\n\n[[ui]]\nslot = \"page\"\n\
-                 id = \"notes\"\ntitle = \"Notes\"\nentry = \"x.html\"\ndeep_link = true\nsearch = \"notes.find\"\n"
+                "{command}\n\n[[provider_calls]]\nname = \"notes.find\"\n\n\
+                 [[settings]]\nkey = \"more\"\ntype = \"bool\"\n{}{}{}",
+                page("notes", ""),
+                page("off", "visible_when = \"more\"\n"),
+                page("view", "terminal = [\"bin/view\"]\n"),
             ),
         );
         let registry = plugin::reload_registry();
-        let search = |state: &std::sync::Arc<AppState>, page: &str| {
-            let query = PageSearchQuery {
-                q: " Cache ".into(),
-                limit: None,
-            };
-            search_plugin_page(
-                State(state.clone()),
-                Path(("acme.notes".to_string(), page.to_string())),
-                axum::extract::Query(query),
-            )
-        };
-        let cityhall = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
-        assert_eq!(
-            search(&cityhall, "notes").await.status(),
-            StatusCode::FORBIDDEN
-        );
-
         let state =
             crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
                 let dir = crate::session::get_app_dir().unwrap();
@@ -2407,9 +2413,33 @@ mod tests {
             });
         let host = state.plugin_host.clone().unwrap();
         host.start(&registry).await;
+        (state, host)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_search_asks_the_plugin_of_a_page_that_is_shown() {
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let (state, host) = notes_plugin(sent.path()).await;
+        let search = |state: &std::sync::Arc<AppState>, page: &str| {
+            let query = PageSearchQuery {
+                q: " Cache ".into(),
+                limit: None,
+            };
+            let page = Path(("acme.notes".to_string(), page.to_string()));
+            search_plugin_page(State(state.clone()), page, axum::extract::Query(query))
+        };
+        let cityhall = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        let refused = search(&cityhall, "notes").await.status();
+        assert_eq!(refused, StatusCode::FORBIDDEN);
+        let unknown = search(&state, "other").await.status();
+        assert_eq!(unknown, StatusCode::NOT_FOUND);
+        let hidden: serde_json::Value = decode(search(&state, "off").await).await;
         assert_eq!(
-            search(&state, "other").await.status(),
-            StatusCode::NOT_FOUND
+            hidden,
+            json!({ "total": 0, "direct": false, "results": [] })
         );
         let found: serde_json::Value = decode(search(&state, "notes").await).await;
         let results = json!([{ "title": "Cache", "link": "n.1" }]);
@@ -2417,21 +2447,39 @@ mod tests {
             found,
             json!({ "total": 7, "direct": false, "results": results })
         );
+        // One line: the hidden page's search never reached the plugin.
+        let received = std::fs::read_to_string(sent.path()).unwrap();
+        host.shutdown().await;
+        let received: serde_json::Value = serde_json::from_str(&received).unwrap();
+        assert_eq!(
+            received["params"],
+            json!({ "page_id": "notes", "query": "Cache", "limit": 50 })
+        );
+    }
 
-        let open = |link: &str| {
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plugin_hears_of_a_link_only_when_the_view_can_open() {
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let (state, host) = notes_plugin(sent.path()).await;
+        let open = |page: &str, link: &str| {
             let owner = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
-            let page = Path(("acme.notes".to_string(), "notes".to_string()));
-            let body = json!({ "link": link });
+            let page = Path(("acme.notes".to_string(), page.to_string()));
+            let body = json!({ "link": link, "only_if_running": true });
             let body = Json(serde_json::from_value(body).unwrap());
             open_plugin_page_terminal(State(state.clone()), owner, page, body)
         };
-        assert_eq!(open("a/b").await.status(), StatusCode::BAD_REQUEST);
-        // The page has no terminal view, but its plugin is told first.
-        assert_eq!(open("n.1").await.status(), StatusCode::NOT_FOUND);
+        let no_view = open("notes", "n.1").await.status();
+        assert_eq!(no_view, StatusCode::NOT_FOUND);
+        assert_eq!(open("view", "a/b").await.status(), StatusCode::BAD_REQUEST);
+        // The view isn't running, but it could be started.
+        open("view", "n.2").await;
         let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let lines = std::fs::read_to_string(sent.path()).unwrap();
-                if lines.contains("plugin.page.open") {
+                if lines.ends_with('\n') {
                     break lines;
                 }
                 tokio::task::yield_now().await;
@@ -2439,18 +2487,13 @@ mod tests {
         });
         let received = received.await.unwrap();
         host.shutdown().await;
-        let received: Vec<serde_json::Value> = received
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let received: serde_json::Value = serde_json::from_str(&received).unwrap();
         assert_eq!(
-            received[0]["params"],
-            json!({ "page_id": "notes", "query": "Cache", "limit": 50 })
+            received["params"],
+            json!({ "page_id": "view", "link": "n.2" })
         );
-        assert_eq!(
-            received[1]["params"],
-            json!({ "page_id": "notes", "link": "n.1" })
-        );
+        let gone = open("view", "n.3").await.status();
+        assert_eq!(gone, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[cfg(unix)]
@@ -4241,6 +4284,7 @@ id = "voice"
                 "url": "/api/plugins/acme.board/pages/board",
                 "capabilities": [],
                 "deep_link": false,
+                "search": false,
                 "placement": "header",
                 "split_view": false,
                 "web_images": false,

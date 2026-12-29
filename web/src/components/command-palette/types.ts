@@ -13,6 +13,8 @@ export interface PluginSearchGroup {
   /** The first result is what was typed, so the group comes first. */
   direct: boolean;
   failed: boolean;
+  /** The results are for an earlier text: shown so that the list keeps its place, but not to be chosen. */
+  stale: boolean;
   actions: CommandAction[];
 }
 

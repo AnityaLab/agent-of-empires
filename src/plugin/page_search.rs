@@ -5,10 +5,12 @@ use std::time::Duration;
 use aoe_plugin_api::{deep_link_value_ok, PluginManifest, ProviderCall};
 use serde_json::{json, Map, Value};
 
+use crate::acp::approvals::hides_display;
 use crate::daemon::{PluginSearchResult, PluginSearchResults, PluginSearchStatus};
 use crate::plugin::provider_call::{dispatch, ProviderCallError};
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::WorkerRef;
+use crate::session::{Config, BIDI_CONTROL_CHARS};
 use crate::time::Timestamp;
 
 pub const MAX_RESULTS: usize = 50;
@@ -18,7 +20,8 @@ const MAX_QUERY_CHARS: usize = 200;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_BYTES: usize = 64 * 1024;
 
-/// Asks the active plugin `plugin_id` what its page `page_id` has for `query`.
+/// Asks the active plugin `plugin_id` what its page `page_id` has for `query`. A page that its
+/// setting hides has nothing, and its plugin doesn't hear of the text.
 pub async fn search_active(
     caller: &dyn WorkerCall,
     plugin_id: &str,
@@ -31,6 +34,12 @@ pub async fn search_active(
         .active()
         .find(|p| p.id() == plugin_id)
         .ok_or(ProviderCallError::NotActive)?;
+    if plugin.has_conditional_page() {
+        let config = tokio::task::spawn_blocking(Config::load_or_warn).await;
+        if plugin.hides_page(page_id, &config.unwrap_or_default()) {
+            return Ok(PluginSearchResults::default());
+        }
+    }
     let worker = WorkerRef {
         plugin_id,
         manifest_hash: &plugin.manifest_hash,
@@ -118,26 +127,32 @@ fn checked_status(status: &Value) -> Option<PluginSearchStatus> {
     })
 }
 
-/// `value` on one line without control characters, cut at `max` characters. `None` when nothing is left.
+/// `value` on one line without control characters or marks that turn the reading direction, cut at
+/// `max` characters. `None` when nothing in it can be seen.
 fn plain_text(value: &Value, max: usize) -> Option<String> {
+    let is_unsafe = |c: char| c.is_control() || BIDI_CONTROL_CHARS.contains(&c);
     let words: Vec<String> = value
         .as_str()?
         .split_whitespace()
-        .map(|word| word.chars().filter(|c| !c.is_control()).collect())
+        .map(|word| word.chars().filter(|c| !is_unsafe(*c)).collect())
         .filter(|word: &String| !word.is_empty())
         .collect();
     let mut text = words.join(" ");
+    if text.chars().all(|c| c == ' ' || hides_display(c)) {
+        return None;
+    }
     if let Some((cut, _)) = text.char_indices().nth(max) {
         let last = text[..cut].char_indices().next_back()?.0;
         text.truncate(last);
         text.push('…');
     }
-    (!text.is_empty()).then_some(text)
+    Some(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::provider_call::tests::Fake;
 
     #[test]
     fn a_bad_result_is_left_out_and_long_or_broken_text_is_cut() {
@@ -148,9 +163,10 @@ mod tests {
                 { "title": "no link" },
                 { "title": "bad link", "link": "a/b" },
                 { "title": 7, "link": "a" },
+                { "title": "\u{200b} \u{202e}", "link": "a" },
                 "text",
                 {
-                    "title": format!("one\n\ttwo\u{1b}[31m {}", "é".repeat(300)),
+                    "title": format!("one\n\t\u{202e}two\u{1b}[31m {}", "é".repeat(300)),
                     "link": "build.w90.3",
                     "detail": ["not text"],
                     "status": { "text": "Needs you", "tone": "purple" },
@@ -177,6 +193,40 @@ mod tests {
 
         for broken in [json!(null), json!([]), json!({ "results": "x" })] {
             assert_eq!(checked(&broken, 50), None, "{broken}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lower_of_the_declared_and_the_own_limit_counts() {
+        for (declared, timeout_ms, max_bytes) in [
+            ("timeout_ms = 9000\nmax_bytes = 900000", 2000, 64 * 1024),
+            ("timeout_ms = 500\nmax_bytes = 1000", 500, 1000),
+        ] {
+            let manifest = PluginManifest::from_toml_str(&format!(
+                "id = \"acme.p\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 capabilities = [\"runtime.worker\", \"search.provide\"]\n\n\
+                 [runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n\n\
+                 [[provider_calls]]\nname = \"find\"\n{declared}\n\n\
+                 [[ui]]\nslot = \"page\"\nid = \"p\"\ntitle = \"P\"\nentry = \"x.html\"\n\
+                 deep_link = true\nsearch = \"find\"\n"
+            ))
+            .unwrap();
+            let fake = Fake::replying(Ok(json!({ "results": [], "pad": "x".repeat(max_bytes) })));
+            let worker = WorkerRef {
+                plugin_id: "acme.p",
+                manifest_hash: "sha256:h",
+            };
+            let found = search(&fake, worker, &manifest, "p", &"é".repeat(300), 99).await;
+            assert!(
+                matches!(found, Err(ProviderCallError::ResponseTooLarge)),
+                "{found:?}"
+            );
+            let calls = fake.calls.lock().unwrap();
+            let (.., params, timeout) = &calls[0];
+            let query = "é".repeat(MAX_QUERY_CHARS);
+            let asked = json!({ "page_id": "p", "query": query, "limit": MAX_RESULTS });
+            assert_eq!(params, &asked);
+            assert_eq!(*timeout, Duration::from_millis(timeout_ms));
         }
     }
 }

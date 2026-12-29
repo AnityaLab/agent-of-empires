@@ -214,6 +214,9 @@ pub struct CommandPaletteDialog {
     pages: Vec<SearchPage>,
     /// One for each of `pages`.
     answers: Vec<Answer>,
+    /// One for each of `pages`: its answer is to an earlier text. The results stay in the list, so
+    /// that it doesn't jump, but can't be chosen.
+    stale: Vec<bool>,
     /// The page whose results are listed alone and in full.
     listed: Option<usize>,
     search_at: Option<Instant>,
@@ -221,7 +224,10 @@ pub struct CommandPaletteDialog {
     pending: Option<Answers>,
     clock: MessageClock,
     matches: Vec<Row>,
+    /// Index into `matches`, or its length when no row is selected.
     selected: usize,
+    /// The user has moved the selection; until then it is on the top row.
+    moved: bool,
     /// Screen row and `matches` index per visible item, captured by `render`
     /// so click and hover need no scroll math.
     visible_item_rows: Vec<(u16, usize)>,
@@ -237,12 +243,14 @@ impl CommandPaletteDialog {
             entries,
             pages: Vec::new(),
             answers: Vec::new(),
+            stale: Vec::new(),
             listed: None,
             search_at: None,
             pending: None,
             clock: MessageClock::default(),
             matches: Vec::new(),
             selected: 0,
+            moved: false,
             visible_item_rows: Vec::new(),
             dialog_area: Rect::default(),
         };
@@ -253,6 +261,7 @@ impl CommandPaletteDialog {
     /// Ask `pages` too, once two characters are typed.
     pub fn searching(mut self, pages: Vec<SearchPage>) -> Self {
         self.answers = pages.iter().map(|_| Answer::None).collect();
+        self.stale = vec![false; pages.len()];
         self.pages = pages;
         self
     }
@@ -279,6 +288,7 @@ impl CommandPaletteDialog {
             match pending.try_recv() {
                 Ok((page, found)) => {
                     self.answers[page] = found.map_or(Answer::Failed, Answer::Found);
+                    self.stale[page] = false;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => self.pending = None,
@@ -286,18 +296,47 @@ impl CommandPaletteDialog {
             changed = true;
         }
         if changed {
-            // A row the user moved to stays selected; else the best match is.
+            // A row the user moved to stays selected.
             let kept = self.matches.get(self.selected).copied();
-            let kept = kept.filter(|_| self.selected > 0);
+            let kept = kept.filter(|_| self.moved);
             self.recompute_matches();
             let at = kept.and_then(|row| self.matches.iter().position(|other| *other == row));
-            self.selected = at.unwrap_or(0);
+            if let Some(at) = at {
+                self.selected = at;
+                self.moved = true;
+            }
         }
         changed
     }
 
     fn query(&self) -> &str {
         self.input.value().trim()
+    }
+
+    /// Whether `row` can be selected.
+    fn is_open(&self, row: Row) -> bool {
+        match row {
+            Row::Entry(_) => true,
+            Row::Hit(page, _) | Row::All(page) => !self.stale[page],
+        }
+    }
+
+    /// Select the next row that can be, or the one before.
+    fn step(&mut self, down: bool) {
+        let len = self.matches.len();
+        let is_open = |row: &usize| self.is_open(self.matches[*row]);
+        let next = if down {
+            let from = if self.selected < len {
+                self.selected + 1
+            } else {
+                0
+            };
+            (from..len).find(is_open)
+        } else {
+            (0..self.selected.min(len)).rev().find(is_open)
+        };
+        self.selected = next.unwrap_or(self.selected);
+        self.moved = self.selected < len;
     }
 
     /// Start the pause before the next question, or forget the answers when too little is typed.
@@ -307,7 +346,14 @@ impl CommandPaletteDialog {
         if self.pages.is_empty() || self.query().chars().count() < SEARCH_MIN_CHARS {
             self.search_at = None;
             self.answers.fill_with(Answer::default);
+            self.stale.fill(false);
         } else {
+            for (answer, stale) in self.answers.iter_mut().zip(&mut self.stale) {
+                if matches!(answer, Answer::Failed) {
+                    *answer = Answer::None;
+                }
+                *stale = answer.found().is_some();
+            }
             self.search_at = Some(Instant::now() + SEARCH_PAUSE);
         }
     }
@@ -348,6 +394,9 @@ impl CommandPaletteDialog {
         else {
             return DialogResult::Continue;
         };
+        if !self.is_open(self.matches[display_idx]) {
+            return DialogResult::Continue;
+        }
         self.selected = display_idx;
         self.pick()
     }
@@ -364,10 +413,11 @@ impl CommandPaletteDialog {
         else {
             return false;
         };
-        if self.selected == display_idx {
+        if self.selected == display_idx || !self.is_open(self.matches[display_idx]) {
             return false;
         }
         self.selected = display_idx;
+        self.moved = true;
         true
     }
 
@@ -382,15 +432,11 @@ impl CommandPaletteDialog {
         match key.code {
             KeyCode::Esc => DialogResult::Cancel,
             KeyCode::Up => {
-                if self.selected > 0 {
-                    self.selected -= 1;
-                }
+                self.step(false);
                 DialogResult::Continue
             }
             KeyCode::Down => {
-                if !self.matches.is_empty() && self.selected + 1 < self.matches.len() {
-                    self.selected += 1;
-                }
+                self.step(true);
                 DialogResult::Continue
             }
             KeyCode::Enter => {
@@ -427,21 +473,30 @@ impl CommandPaletteDialog {
         (0..shown).map(move |hit| Row::Hit(page, hit)).chain(all)
     }
 
+    /// List what fits, with the top row selected. An old result on top leaves nothing selected, so
+    /// Enter waits for the answer.
     fn recompute_matches(&mut self) {
-        self.selected = 0;
+        self.matches = self.matching_rows();
+        let top = self.matches.first();
+        let is_open = top.is_none_or(|row| self.is_open(*row));
+        self.selected = if is_open { 0 } else { self.matches.len() };
+        self.moved = false;
+    }
+
+    fn matching_rows(&self) -> Vec<Row> {
         if let Some(page) = self.listed {
             let found = self.answers[page].found();
             let hits = found.map_or(0, |found| found.results.len());
-            self.matches = (0..hits).map(|hit| Row::Hit(page, hit)).collect();
-            return;
+            return (0..hits).map(|hit| Row::Hit(page, hit)).collect();
         }
         if self.query().is_empty() {
             let entries = sort_indices_by_group(&self.entries);
-            self.matches = entries.into_iter().map(Row::Entry).collect();
-            return;
+            return entries.into_iter().map(Row::Entry).collect();
         }
+        let (stale, fresh): (Vec<usize>, Vec<usize>) =
+            (0..self.pages.len()).partition(|page| self.stale[*page]);
         let is_direct = |page: &usize| self.answers[*page].found().is_some_and(|f| f.direct);
-        let (direct, others): (Vec<usize>, Vec<usize>) = (0..self.pages.len()).partition(is_direct);
+        let (direct, others): (Vec<usize>, Vec<usize>) = fresh.into_iter().partition(is_direct);
         // Hits come before commands that have the typed letters only scattered.
         let query = self.query().to_lowercase();
         let any_hits = self.answers.iter().any(|answer| answer.found().is_some());
@@ -454,12 +509,12 @@ impl CommandPaletteDialog {
         let (named, loose): (Vec<usize>, Vec<usize>) =
             self.matching_entries().into_iter().partition(named);
         let rows = |pages: Vec<usize>| pages.into_iter().flat_map(|page| self.hits(page));
-        let matches = rows(direct)
+        rows(direct)
             .chain(named.into_iter().map(Row::Entry))
             .chain(rows(others))
+            .chain(rows(stale))
             .chain(loose.into_iter().map(Row::Entry))
-            .collect();
-        self.matches = matches;
+            .collect()
     }
 
     /// The entries that fit the query, best first.
@@ -896,8 +951,9 @@ mod tests {
         assert!(dialog.apply_answers());
         assert!(matches!(dialog.matches[0], Row::Entry(_)));
         // A row the user moved to stays selected when another answer reorders the list.
-        let last_hit = dialog.matches.iter().position(|row| *row == Row::Hit(0, 2));
-        dialog.selected = last_hit.unwrap();
+        while dialog.matches[dialog.selected] != Row::Hit(0, 2) {
+            dialog.handle_key(key(KeyCode::Down));
+        }
         dialog.await_answers(answer(true));
         assert!(dialog.apply_answers());
         assert_eq!(dialog.matches[0], Row::Hit(0, 0));
@@ -917,5 +973,53 @@ mod tests {
         let marked = marked("Caf\u{e9}, CACHE", "cafe cache", Style::default());
         let marked: Vec<&str> = marked.iter().map(|span| &*span.content).collect();
         assert_eq!(marked, ["Caf\u{e9}", ", ", "CACHE"]);
+    }
+
+    #[test]
+    fn a_result_of_an_earlier_text_cannot_be_opened() {
+        let page = SearchPage {
+            plugin_id: "acme.notes".into(),
+            id: "notes".into(),
+            title: "Notes".into(),
+        };
+        let mut dialog = make_dialog().searching(vec![page]);
+        let answer = |dialog: &mut CommandPaletteDialog, link: &str| {
+            let results = [serde_json::json!({ "title": "Card", "link": link })];
+            let found = serde_json::json!({ "total": 1, "direct": true, "results": results });
+            let (sender, answers) = std::sync::mpsc::channel();
+            let found = serde_json::from_value(found).unwrap();
+            sender.send((0, Some(found))).unwrap();
+            dialog.await_answers(answers);
+            assert!(dialog.apply_answers());
+        };
+        type_query(&mut dialog, "setting");
+        answer(&mut dialog, "n.1");
+        assert_eq!(dialog.matches[dialog.selected], Row::Hit(0, 0));
+
+        // What fits now stands above the old result, which stays in sight.
+        type_query(&mut dialog, "s");
+        assert!(matches!(dialog.matches[0], Row::Entry(_)));
+        assert!(dialog.matches.contains(&Row::Hit(0, 0)));
+        // The first row counts as chosen once the user has gone back to it.
+        dialog.handle_key(key(KeyCode::Down));
+        dialog.handle_key(key(KeyCode::Up));
+        let chosen = dialog.matches[dialog.selected];
+        answer(&mut dialog, "n.2");
+        assert_eq!(dialog.matches[0], Row::Hit(0, 0));
+        assert_eq!(dialog.matches[dialog.selected], chosen);
+
+        type_query(&mut dialog, " 901");
+        assert_eq!(dialog.matches, [Row::Hit(0, 0)]);
+        for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+            let done = dialog.handle_key(key(code));
+            assert!(matches!(done, DialogResult::Continue));
+        }
+        answer(&mut dialog, "n.901");
+        match dialog.handle_key(key(KeyCode::Enter)) {
+            DialogResult::Submit(PaletteAction::OpenPageLink { link, .. }) => {
+                assert_eq!(link, "n.901");
+            }
+            _ => panic!("expected OpenPageLink"),
+        }
     }
 }

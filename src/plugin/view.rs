@@ -158,6 +158,11 @@ impl LoadedPlugin {
             })
     }
 
+    pub(super) fn hides_page(&self, page_id: &str, config: &Config) -> bool {
+        let mut pages = self.manifest.ui.iter().filter(|u| u.slot == UiSlot::Page);
+        pages.any(|u| u.id == page_id && self.hides(u, config))
+    }
+
     fn hides(&self, ui: &UiContribution, config: &Config) -> bool {
         ui.visible_when
             .as_deref()

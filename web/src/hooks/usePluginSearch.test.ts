@@ -15,7 +15,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("asks each listed page with a search, and keeps no answer for a text that is gone", async () => {
+it("asks each listed page with a search, and tells an answer to an earlier text apart", async () => {
   const page = (id: string, over: Partial<api.PluginPage> = {}) =>
     ({ plugin_id: "acme", id, title: id, url: `/pages/${id}`, search: true, ...over }) as api.PluginPage;
   const pages = [page("notes"), page("wiki"), page("off", { hidden: true }), page("plain", { search: false })];
@@ -38,9 +38,10 @@ it("asks each listed page with a search, and keeps no answer for a text that is 
     ["/pages/wiki", "cache"],
   ]);
   expect(result.current.loading).toBe(false);
-  expect(result.current.answers.map(({ page, found }) => [page.id, found])).toEqual([
-    ["notes", found],
-    ["wiki", null],
+  const answers = () => result.current.answers.map(({ page, found, stale }) => [page.id, found, stale]);
+  expect(answers()).toEqual([
+    ["notes", found, false],
+    ["wiki", null, false],
   ]);
 
   // A poll replaces the pages; that asks nothing again.
@@ -48,6 +49,9 @@ it("asks each listed page with a search, and keeps no answer for a text that is 
   await pause();
   expect(spy).toHaveBeenCalledTimes(2);
 
+  rerender({ query: "zebra", pages });
+  expect(answers()).toEqual([["notes", found, true]]);
+  expect(result.current.loading).toBe(true);
   rerender({ query: "", pages });
   rerender({ query: "zebra", pages });
   expect(result.current).toEqual({ answers: [], loading: true });

@@ -9,9 +9,11 @@ export interface PluginSearchAnswer {
   page: PluginPage;
   /** Null when the page's plugin gave no answer. */
   found: PluginSearchResults | null;
+  /** The answer is to an earlier text. */
+  stale: boolean;
 }
 
-/** What the plugins of pages with a `search` find for `query`. Each answer stays until the page's next one. */
+/** What the plugins of pages with a `search` find for `query`. Results stay, as stale, until the page's next answer. */
 export function usePluginSearch(
   query: string,
   pages: PluginPage[] | null,
@@ -44,7 +46,9 @@ export function usePluginSearch(
   return {
     answers: asked.flatMap((page) => {
       const answer = byUrl[page.url];
-      return answer ? [{ page, found: answer.found }] : [];
+      if (!answer) return [];
+      const stale = answer.query !== normalized;
+      return stale && !answer.found ? [] : [{ page, found: answer.found, stale }];
     }),
     loading: asked.some((page) => byUrl[page.url]?.query !== normalized),
   };

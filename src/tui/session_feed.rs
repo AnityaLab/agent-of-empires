@@ -2197,8 +2197,6 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
-    /// Start the program of a plugin page or the home terminal, or find the running one. It
-    /// belongs to no session, so it doesn't wait in a session's queue.
     /// Asks the Daemon what each of `pages` finds for `query`. Every page sends its index in
     /// `pages` and its answer, or `None` when it gave none.
     pub(crate) fn search_plugin_pages(
@@ -2230,6 +2228,8 @@ impl SessionFeed {
         answers
     }
 
+    /// Start the program of a plugin page or the home terminal, or find the running one. It
+    /// belongs to no session, so it doesn't wait in a session's queue.
     pub(crate) fn open_plugin_page(
         &self,
         page: TerminalPage,

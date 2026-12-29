@@ -1536,7 +1536,7 @@ The worker answers `{ "results", "total"?, "direct"? }`, best result first:
 | `status` | `{ "text", "tone"?, "icon"? }`: 24 characters, one of `neutral`, `info`, `success`, `warn`, `danger`, and a lucide icon name. Without a known icon the tone gets a sign of its own. |
 | `at` | An RFC 3339 time. The palette shows the age after the status. |
 
-`total` is how many there are in all; the palette shows three of them and leads to the rest. `direct: true` says that the first result is what was typed, such as its number, and puts the page's group first. All text is plain. The host cuts what is too long, leaves out a result without a title or a valid link, and marks the typed words itself, whatever their case and accents.
+`total` is how many there are in all. The palette shows the first three results and, on request, the others of the same answer, so never more than `limit`; it doesn't ask for more, but says how many there are. `direct: true` says that the first result is what was typed, such as its number, and puts the page's group first. All text is plain. The host cuts what is too long, leaves out a result without a title or a valid link, and marks the typed words itself, whatever their case and accents.
 
 Choosing a result opens the page with its `link`. In the terminal app, a page with a [terminal view](#terminal-view) opens there: the host first sends the worker the notification `plugin.page.open` with `{ "page_id", "link" }`, then opens the view, whose program may still be starting. A page without a terminal view opens in the browser.
 

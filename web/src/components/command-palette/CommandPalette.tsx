@@ -22,8 +22,8 @@ function actionText(a: CommandAction): string {
   return [a.title, a.subtitle ?? "", ...(a.keywords ?? [])].join(" ");
 }
 
-// The cmdk item value, and what a row is found by.
-function actionValue(a: CommandAction): string {
+// What a row is found by.
+function haystack(a: CommandAction): string {
   return `${a.id} ${actionText(a)}`;
 }
 
@@ -36,7 +36,7 @@ const PLUGIN_HITS_SHOWN = 3;
 /** How well a row fits. Conversations matched by content on the server, so their hits are always kept. */
 function score(action: CommandAction, search: string): number {
   if (!search || action.group === "Conversations") return 1;
-  const fit = defaultFilter!(actionValue(action), search) ?? 0;
+  const fit = defaultFilter!(haystack(action), search) ?? 0;
   return fit >= MIN_SCORE ? fit : 0;
 }
 
@@ -111,9 +111,9 @@ function rankSections(sections: Section[], search: string): Section[] {
   if (!sections.some(({ plugin, items }) => plugin && items.length > 0)) return sections;
   const typed = search.trim().toLowerCase();
   const rank = ({ id, items, plugin }: Section) => {
-    if (plugin) return plugin.direct ? 0 : 2;
+    if (plugin) return plugin.stale ? 4 : plugin.direct ? 0 : 2;
     if (id === "Conversations") return 3;
-    if (!items.some((action) => actionText(action).toLowerCase().includes(typed))) return 4;
+    if (!items.some((action) => actionText(action).toLowerCase().includes(typed))) return 5;
     return id === "Settings" ? 3 : 1;
   };
   return [...sections].sort((a, b) => rank(a) - rank(b));
@@ -134,8 +134,15 @@ export function CommandPalette({
   const [search, setSearch] = useState("");
   const [activeTab, setActiveTab] = useState<PaletteTab>("All");
   const [selected, setSelected] = useState("");
+  // The user has moved the highlight; until then it is on the top row.
   const [moved, setMoved] = useState(false);
-  const [lastLead, setLastLead] = useState<string | null>(null);
+  const [lastTop, setLastTop] = useState<string | null>(null);
+  // cmdk also highlights rows by itself; only what it does while handling a key or the pointer is the user's.
+  const userEvent = useRef(false);
+  const highlightTop = () => {
+    setMoved(false);
+    setLastTop(null);
+  };
   // `id` is the overlay key, so retyping the same cheat replays it.
   const [cheat, setCheat] = useState<{ effect: CheatEffect; id: number } | null>(null);
 
@@ -150,7 +157,7 @@ export function CommandPalette({
       return;
     }
     setSearch(value);
-    setMoved(false);
+    highlightTop();
     onSearchChange?.(value);
   };
 
@@ -184,6 +191,7 @@ export function CommandPalette({
       setSearch("");
       setCheat(null);
       setActiveTab("All");
+      highlightTop();
     }
   }
 
@@ -210,14 +218,6 @@ export function CommandPalette({
   }, [actions, plugins, search]);
 
   const ranked = useMemo(() => rankSections(sections, search), [sections, search]);
-  // The top row stays highlighted when a plugin's answer changes it, unless the user has moved the highlight.
-  const top = ranked.find(({ items }) => items.length > 0);
-  const lead = top && plugins.length > 0 ? actionValue(top.items[0]!) : null;
-  if (lead !== lastLead) {
-    setLastLead(lead);
-    if (lead && !moved && activeTab === "All") setSelected(lead);
-  }
-
   // Conversations stays reachable while its content search is in flight.
   const tabs = useMemo(
     () => [
@@ -230,6 +230,13 @@ export function CommandPalette({
   if (activeTab !== "All" && !tabs.some((tab) => tab.id === activeTab)) setActiveTab("All");
 
   const visibleSections = activeTab === "All" ? ranked : sections.filter((section) => section.id === activeTab);
+  // An old result on top leaves nothing highlighted, so Enter waits for the answer.
+  const topSection = visibleSections.find(({ items }) => items.length > 0);
+  const top = topSection && !topSection.plugin?.stale ? topSection.items[0]!.id : "";
+  if (top !== lastTop) {
+    setLastTop(top);
+    if (!moved) setSelected(top);
+  }
   const visibleCount = visibleSections.reduce((n, { items, plugin }) => n + (plugin?.total ?? items.length), 0);
   const failed = visibleSections.some((section) => section.plugin?.failed);
 
@@ -245,9 +252,8 @@ export function CommandPalette({
 
   const showTab = (id: PaletteTab) => {
     setActiveTab(id);
+    highlightTop();
     if (listRef.current) listRef.current.scrollTop = 0;
-    const first = ranked.find(({ id: section, items }) => (id === "All" || section === id) && items.length > 0);
-    setSelected(first ? actionValue(first.items[0]!) : "");
   };
 
   const cycleTab = (dir: 1 | -1) => {
@@ -258,7 +264,7 @@ export function CommandPalette({
   };
 
   const onKeyDown = (e: ReactKeyboardEvent) => {
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") setMoved(true);
+    userEvent.current = false;
     if (e.key !== "Tab") return;
     e.preventDefault();
     cycleTab(e.shiftKey ? -1 : 1);
@@ -271,6 +277,7 @@ export function CommandPalette({
       aria-label="Command palette"
       className={`fixed inset-0 z-[60] flex items-start justify-center ${BACKDROP} animate-fade-in pt-[15vh] max-md:pt-[max(12px,env(safe-area-inset-top))] px-3`}
       onClick={onClose}
+      onKeyDownCapture={() => (userEvent.current = true)}
       onKeyDown={onKeyDown}
       data-testid="command-palette-backdrop"
     >
@@ -280,7 +287,11 @@ export function CommandPalette({
         // Filtered and sorted above: cmdk sorts by moving nodes, which rows that arrive later end up out of order in.
         shouldFilter={false}
         value={selected}
-        onValueChange={setSelected}
+        onValueChange={(value) => {
+          if (!userEvent.current) return;
+          setMoved(true);
+          setSelected(value);
+        }}
         className={`${DIALOG} w-full max-w-[600px] overflow-hidden animate-slide-up`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -338,7 +349,8 @@ export function CommandPalette({
 
         <Command.List
           ref={listRef}
-          onPointerMove={() => setMoved(true)}
+          onPointerMoveCapture={() => (userEvent.current = true)}
+          onPointerMove={() => (userEvent.current = false)}
           className="max-h-[50vh] max-md:max-h-[50dvh] overflow-y-auto p-1"
         >
           <Command.Empty className="px-4 py-8 text-center text-sm text-text-muted">
@@ -370,9 +382,10 @@ export function CommandPalette({
                 {shown.map((action) => (
                   <Command.Item
                     key={action.id}
-                    value={actionValue(action)}
+                    value={action.id}
+                    disabled={plugin?.stale}
                     onSelect={() => run(action)}
-                    className={`${ITEM} cursor-pointer text-text-secondary data-[selected=true]:bg-surface-700/60 data-[selected=true]:text-text-primary`}
+                    className={`${ITEM} cursor-pointer data-[disabled=true]:cursor-default text-text-secondary data-[selected=true]:bg-surface-700/60 data-[selected=true]:text-text-primary`}
                   >
                     {action.status && (
                       <span className="font-mono text-text-muted w-4 shrink-0 text-center leading-5 max-md:leading-6">
@@ -393,10 +406,11 @@ export function CommandPalette({
                 {plugin && !inTab && plugin.total > shown.length && (
                   <Command.Item
                     value={`${id}:all`}
+                    disabled={plugin.stale}
                     onSelect={() => showTab(id)}
                     // The palette stays open, so the field keeps the focus.
                     onMouseDown={(e) => e.preventDefault()}
-                    className={`${ITEM} cursor-pointer items-center text-text-secondary data-[selected=true]:bg-surface-700/60 data-[selected=true]:text-text-primary`}
+                    className={`${ITEM} cursor-pointer data-[disabled=true]:cursor-default items-center text-text-secondary data-[selected=true]:bg-surface-700/60 data-[selected=true]:text-text-primary`}
                   >
                     <ArrowRight className="size-4 shrink-0 text-text-muted" />
                     All {plugin.total} on {title}

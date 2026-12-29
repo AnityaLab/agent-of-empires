@@ -122,22 +122,22 @@ fn serialized_len(value: &Value) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::plugin::worker_requests::CallTicket;
     use futures_util::future::BoxFuture;
     use serde_json::json;
     use std::sync::Mutex;
 
-    type Reply = Result<Value, WorkerRequestError>;
+    pub type Reply = Result<Value, WorkerRequestError>;
 
-    struct Fake {
+    pub struct Fake {
         reply: Mutex<Option<Reply>>,
-        calls: Mutex<Vec<(String, String, String, Value, Duration)>>,
+        pub calls: Mutex<Vec<(String, String, String, Value, Duration)>>,
     }
 
     impl Fake {
-        fn replying(reply: Reply) -> Self {
+        pub fn replying(reply: Reply) -> Self {
             Self {
                 reply: Mutex::new(Some(reply)),
                 calls: Mutex::default(),
