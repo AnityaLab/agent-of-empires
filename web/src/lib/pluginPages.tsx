@@ -1,7 +1,9 @@
 import { PluginIdentityIcon } from "../components/settings/PluginIdentityIcon";
-import type { CommandAction } from "../components/command-palette/types";
-import type { PluginPage, PluginUiEntry } from "./api";
+import type { CommandAction, PluginSearchGroup } from "../components/command-palette/types";
+import type { PluginSearchAnswer } from "../hooks/usePluginSearch";
+import type { PluginPage, PluginUiEntry, PluginUiTone } from "./api";
 import { isRecord } from "./pluginBridge";
+import { lucideIcon, toneText } from "./pluginUi";
 import { requestNavigate } from "./sessionRoute";
 
 export function pluginPagePath(page: Pick<PluginPage, "plugin_id" | "id">): string {
@@ -48,4 +50,40 @@ export function buildPluginPageActions(pages: PluginPage[] | null): CommandActio
     icon: <PluginIdentityIcon icon={page.icon} />,
     perform: () => requestNavigate(pluginPagePath(page)),
   }));
+}
+
+const TONE_ICON: Record<PluginUiTone, string> = {
+  neutral: "circle",
+  info: "info",
+  success: "check",
+  warn: "circle-alert",
+  danger: "circle-x",
+};
+
+/** The palette's group of each page whose plugin was asked. A result opens the page with its link. */
+export function buildPluginSearchGroups(answers: PluginSearchAnswer[]): PluginSearchGroup[] {
+  return answers.map(({ page, found }) => {
+    const id = `plugin:${page.plugin_id}/${page.id}` as const;
+    return {
+      id,
+      title: page.title,
+      total: found?.total ?? 0,
+      direct: found?.direct ?? false,
+      failed: !found,
+      actions: (found?.results ?? []).map(({ title, link, detail, meta, status, at }, index) => {
+        const tone = status?.tone ?? "neutral";
+        const Icon = status && (lucideIcon(status.icon) ?? lucideIcon(TONE_ICON[tone]));
+        return {
+          id: `${id}:${index}`,
+          title,
+          detail,
+          meta,
+          state: status || at ? { text: status?.text ?? "", className: toneText(tone), at } : undefined,
+          group: id,
+          icon: Icon ? <Icon className={`size-4 ${toneText(tone) ?? ""}`} /> : <PluginIdentityIcon icon={page.icon} />,
+          perform: () => requestNavigate(`${pluginPagePath(page)}?link=${encodeURIComponent(link)}`),
+        };
+      }),
+    };
+  });
 }

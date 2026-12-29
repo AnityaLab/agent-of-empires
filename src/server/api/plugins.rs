@@ -691,10 +691,14 @@ pub async fn plugin_ui_state(
     } else {
         crate::session::Config::default()
     };
-    let pages: Vec<_> = registry
+    let mut pages: Vec<_> = registry
         .active()
         .flat_map(|p| p.pages(&config, &registry))
         .collect();
+    // Without a host no worker runs, so nobody answers a search.
+    if state.plugin_host.is_none() {
+        pages.iter_mut().for_each(|page| page.search = false);
+    }
     // Only the terminal app lists these. A dashboard must not wait for tmux, and its plugin pages
     // must not learn about each other's.
     let mut terminal_pages = Vec::new();
@@ -1123,6 +1127,37 @@ pub async fn invoke_plugin_provider_call(
 }
 
 #[derive(Deserialize)]
+pub struct PageSearchQuery {
+    pub q: String,
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/plugins/{id}/pages/{page_id}/search`: what the page's plugin finds for the typed text.
+/// A read like the search in conversations: allowed in `--read-only`, closed in CityHall.
+pub async fn search_plugin_page(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path((id, page_id)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<PageSearchQuery>,
+) -> Response {
+    use plugin::page_search;
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Some(host) = state.plugin_host.as_ref() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_host",
+            "Plugin host is not running",
+        );
+    };
+    let limit = query.limit.unwrap_or(page_search::MAX_RESULTS);
+    match page_search::search_active(host.as_ref(), &id, &page_id, &query.q, limit).await {
+        Ok(found) => Json(found).into_response(),
+        Err(error) => super::api_error_with_code_header(error.api_code(), error.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct InvokeCommandBody {
     /// The session the command is invoked from. Forwarded to the worker so a
     /// per-session command scopes its work, and validated to exist first.
@@ -1432,6 +1467,22 @@ pub async fn open_plugin_page_terminal(
             ApiErrorCode::LocalOwnerRequired,
             "Only the Daemon's owner on its own machine can open a plugin's terminal view",
         );
+    }
+    if let Some(link) = &body.link {
+        let takes_links = plugin::registry()
+            .active()
+            .any(|p| p.id() == id && p.manifest.page_deep_link(&page_id));
+        if !takes_links || !aoe_plugin_api::deep_link_value_ok(link) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_link",
+                "This page can't open that link",
+            );
+        }
+        if let Some(host) = &state.plugin_host {
+            let params = json!({ "page_id": page_id, "link": link });
+            host.notify_worker(&id, "plugin.page.open", params).await;
+        }
     }
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
     let plugin = id.clone();
@@ -2303,6 +2354,105 @@ mod tests {
         }
     }
 
+    /// A plugin whose worker answers one search and writes down what it was sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_search_asks_the_pages_plugin_and_a_chosen_link_is_told_to_it() {
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        let script = r##"while IFS= read -r line; do
+            printf '%s\n' "$line" >> "$1"
+            case "$line" in *provider.notes.find*)
+                id=${line#*\"id\":\"}; id=${id%%\"*}
+                echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"total\":7,\"results\":[{\"title\":\"Cache\",\"link\":\"n.1\"},{}]}}";;
+            esac
+        done"##;
+        let command = ["sh", "-c", script, "sh", sent.path().to_str().unwrap()];
+        let command = json!(command);
+        plugin::install_test_plugin(
+            "acme.notes",
+            75,
+            &["runtime.worker", "search.provide"],
+            &format!(
+                "{command}\n\n[[provider_calls]]\nname = \"notes.find\"\n\n[[ui]]\nslot = \"page\"\n\
+                 id = \"notes\"\ntitle = \"Notes\"\nentry = \"x.html\"\ndeep_link = true\nsearch = \"notes.find\"\n"
+            ),
+        );
+        let registry = plugin::reload_registry();
+        let search = |state: &std::sync::Arc<AppState>, page: &str| {
+            let query = PageSearchQuery {
+                q: " Cache ".into(),
+                limit: None,
+            };
+            search_plugin_page(
+                State(state.clone()),
+                Path(("acme.notes".to_string(), page.to_string())),
+                axum::extract::Query(query),
+            )
+        };
+        let cityhall = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        assert_eq!(
+            search(&cityhall, "notes").await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let state =
+            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                let dir = crate::session::get_app_dir().unwrap();
+                let work = state.runtime.work.clone();
+                state.plugin_host =
+                    Some(plugin::host::PluginHost::new(&dir, "default", None, work).unwrap());
+            });
+        let host = state.plugin_host.clone().unwrap();
+        host.start(&registry).await;
+        assert_eq!(
+            search(&state, "other").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let found: serde_json::Value = decode(search(&state, "notes").await).await;
+        let results = json!([{ "title": "Cache", "link": "n.1" }]);
+        assert_eq!(
+            found,
+            json!({ "total": 7, "direct": false, "results": results })
+        );
+
+        let open = |link: &str| {
+            let owner = Some(axum::Extension(Principal::LocalPeer { uid: 1000 }));
+            let page = Path(("acme.notes".to_string(), "notes".to_string()));
+            let body = json!({ "link": link });
+            let body = Json(serde_json::from_value(body).unwrap());
+            open_plugin_page_terminal(State(state.clone()), owner, page, body)
+        };
+        assert_eq!(open("a/b").await.status(), StatusCode::BAD_REQUEST);
+        // The page has no terminal view, but its plugin is told first.
+        assert_eq!(open("n.1").await.status(), StatusCode::NOT_FOUND);
+        let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let lines = std::fs::read_to_string(sent.path()).unwrap();
+                if lines.contains("plugin.page.open") {
+                    break lines;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let received = received.await.unwrap();
+        host.shutdown().await;
+        let received: Vec<serde_json::Value> = received
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            received[0]["params"],
+            json!({ "page_id": "notes", "query": "Cache", "limit": 50 })
+        );
+        assert_eq!(
+            received[1]["params"],
+            json!({ "page_id": "notes", "link": "n.1" })
+        );
+    }
+
     #[cfg(unix)]
     async fn decode<T: serde::de::DeserializeOwned>(response: Response) -> T {
         let status = response.status();
@@ -2929,6 +3079,7 @@ mod tests {
                     size: None,
                     restart: false,
                     only_if_running: false,
+                    link: None,
                 }),
             )
             .await;

@@ -50,6 +50,8 @@ pub struct PluginPageView {
     pub capabilities: Vec<String>,
     /// The page opted in to receive the `?link=` value of its dashboard URL.
     pub deep_link: bool,
+    /// The page's plugin answers the command palette's search.
+    pub search: bool,
     /// `"header"` or `"sidebar"`: where the desktop dashboard lists the page.
     pub placement: &'static str,
     /// The page opted in to showing the session it opens in a split pane.
@@ -141,6 +143,7 @@ impl LoadedPlugin {
                 url: page_url(self.id(), &u.id),
                 capabilities: self.capability_ids(),
                 deep_link: u.deep_link,
+                search: u.search.is_some(),
                 placement: u.placement.unwrap_or_default().as_str(),
                 split_view: u.split_view,
                 // The page is served with them only while its file matches the revision.

@@ -578,6 +578,26 @@ impl DaemonClient {
         self.request_json(self.http.post(url).json(body)).await
     }
 
+    /// `GET /api/plugins/{id}/pages/{page_id}/search`: what the page's plugin finds for `text`.
+    pub async fn search_plugin_page(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        text: &str,
+    ) -> Result<PluginSearchResults, DaemonClientError> {
+        let path = format!(
+            "plugins/{}/pages/{}/search",
+            transport::path_segment(plugin_id)?,
+            transport::path_segment(page_id)?
+        );
+        let url = self
+            .sessions_url
+            .join(&path)
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.get(url).query(&[("q", text)]))
+            .await
+    }
+
     /// `POST /api/home-terminal`: start the home terminal's first shell, or find the running one.
     pub async fn open_home_terminal(
         &self,

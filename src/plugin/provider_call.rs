@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use aoe_plugin_api::{PluginManifest, PROVIDER_CALL_METHOD_PREFIX};
+use aoe_plugin_api::{PluginManifest, ProviderCall, PROVIDER_CALL_METHOD_PREFIX};
 use serde_json::Value;
 
 use crate::daemon::ApiErrorCode;
@@ -84,16 +84,27 @@ pub async fn call(
         .iter()
         .find(|c| c.name == name)
         .ok_or(ProviderCallError::Undeclared)?;
+    let worker = WorkerRef {
+        plugin_id,
+        manifest_hash,
+    };
+    dispatch(caller, worker, decl, params).await
+}
+
+/// Sends `decl`'s request to the worker and holds both sides to its limits.
+pub(super) async fn dispatch(
+    caller: &dyn WorkerCall,
+    worker: WorkerRef<'_>,
+    decl: &ProviderCall,
+    params: Value,
+) -> Result<Value, ProviderCallError> {
     if serialized_len(&params) > decl.max_bytes {
         return Err(ProviderCallError::RequestTooLarge);
     }
-    let method = format!("{PROVIDER_CALL_METHOD_PREFIX}{name}");
+    let method = format!("{PROVIDER_CALL_METHOD_PREFIX}{}", decl.name);
     let reply = caller
         .call(
-            WorkerRef {
-                plugin_id,
-                manifest_hash,
-            },
+            worker,
             &method,
             params,
             Duration::from_millis(decl.timeout_ms),
